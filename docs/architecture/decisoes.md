@@ -63,8 +63,34 @@ Este arquivo registra as principais decisões tomadas durante o desenvolvimento,
 
 **Como usar**: o ID desse projeto (`tech-challenge-alfabet-3340`) deve ser informado no widget `billing_project_id` dos notebooks `ingestao_bronze.py` ao rodar no Databricks.
 
+## União de alunos batch + streaming na Silver
+
+**Decisão**: o notebook `tratamento_silver.py` agora lê `bronze.alfabetizacao.alunos` (batch) e, se existir, `bronze.alfabetizacao.alunos_streaming` também, unindo as duas com `unionByName(allowMissingColumns=True)` antes de aplicar a regra do ponto de corte.
+
+**Por quê**: antes dessa mudança, os dados que chegavam pelo Auto Loader ficavam só na Bronze e nunca alimentavam Silver/Gold - a ingestão em streaming existia, mas não tinha efeito nenhum no resultado final. A checagem `spark.catalog.tableExists` evita erro em quem ainda não rodou o notebook de streaming nenhuma vez. `allowMissingColumns=True` é necessário porque a tabela de streaming não tem exatamente as mesmas colunas da tabela batch (ex: `timestamp_evento`).
+
+## Scripts de qualidade em `quality/`
+
+**Decisão**: as checagens de qualidade (antes só `print` soltos no fim do notebook Silver) viraram funções reutilizáveis em `quality/validacoes.py` (`checar_duplicidade`, `checar_valores_ausentes`, `checar_chave_estrangeira`), chamadas tanto pela Silver quanto pela Gold. O resultado de cada checagem é gravado em `quality.alfabetizacao.relatorio_qualidade` via `registrar_relatorio`.
+
+**Por quê**: o desafio pede scripts de validação como artefato do repositório, não só prints dentro de um notebook. Gravar o resultado numa tabela (em vez de só imprimir) também é o que permite consultar o histórico de qualidade depois - vira a base do monitoramento pedido no desafio.
+
+## Camada Gold
+
+**Decisão**: o indicador de alfabetização é **calculado a partir dos microdados de alunos** (`silver.alunos`, já com batch + streaming unidos), agregado em três níveis - `gold.indicador_municipio`, `gold.indicador_uf`, `gold.indicador_brasil` -, e comparado com as metas oficiais em `gold.comparacao_meta_resultado` (uma linha por local x ano da meta, de 2024 a 2030, com a diferença até cada meta da trajetória).
+
+**Por quê**: calcular o indicador nós mesmos, em vez de usar uma coluna de indicador pronta que porventura exista nas tabelas `uf`/`municipio` da Base dos Dados, é o que faz a Gold refletir dados novos vindos do streaming - se o indicador fosse só uma cópia de um valor já calculado pelo Inep (uma foto fixa da pesquisa de 2023), o streaming nunca apareceria no resultado final, e a "pipeline híbrida" seria híbrida só até a Bronze.
+
+**Ponto de atenção**: o cálculo não abre o indicador por rede de ensino (usa todos os alunos avaliados do local), porque essa coluna não é usada em nenhum outro ponto já revisado do código de alunos - ao comparar com a meta (que tem uma linha por rede), a mesma taxa calculada é comparada com a meta de cada rede. Se ao rodar contra os dados reais fizer sentido abrir por rede, ajustar `calcular_indicador` para incluir essa coluna no agrupamento.
+
+## Particionamento das tabelas (FinOps)
+
+**Decisão**: só as tabelas com volume relevante e uma coluna de filtro natural foram particionadas - `silver.alunos` por `ano`, `silver.metas` por `abrangencia`, `gold.indicador_municipio` e `gold.comparacao_meta_resultado` por `sigla_uf`/`abrangencia`. Tabelas de dimensão pequenas (`uf`, `municipio`, `indicador_uf`, `indicador_brasil`) ficaram sem partição de propósito.
+
+**Por quê**: particionar tabela pequena cria muitos arquivos minúsculos e piora a performance em vez de ajudar - só vale a pena quando a tabela é grande e a coluna de partição é um filtro comum nas consultas.
+
 ## Decisões ainda em aberto
 
-- Formato final dos datasets da camada **Gold**
-- Estratégia de monitoramento mais ampla (além do que já existe no notebook de streaming) e como isso vai ser demonstrado
-- Como a otimização de custos (FinOps) será aplicada e documentada
+- Vídeo executivo (até 5 minutos)
+- Enriquecimento com fontes externas (Censo Escolar, IBGE, Atlas do Desenvolvimento Humano) - opcional
+- A estimativa de custo no README (seção 7) é qualitativa/por faixa, não um valor exato em R$ - refinar depois de rodar a pipeline de verdade e ver o tamanho real do cluster e a frequência de execução
