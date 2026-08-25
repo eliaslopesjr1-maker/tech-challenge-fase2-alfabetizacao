@@ -18,6 +18,10 @@
 from pyspark.sql import functions as F
 from pyspark.sql.window import Window
 
+# Importa as funções de checagem de qualidade em quality/validacoes.py. Funciona
+# porque o Databricks Repos coloca a raiz do repositório no sys.path automaticamente.
+from quality.validacoes import checar_duplicidade, checar_valores_ausentes, checar_chave_estrangeira, registrar_relatorio
+
 CATALOGO_BRONZE = "bronze"
 CATALOGO_SILVER = "silver"
 SCHEMA = "alfabetizacao"
@@ -150,7 +154,7 @@ df_metas_silver = (
     .dropDuplicates()
 )
 
-df_metas_silver.write.format("delta").mode("overwrite").saveAsTable(f"{CATALOGO_SILVER}.{SCHEMA}.metas")
+df_metas_silver.write.format("delta").mode("overwrite").partitionBy("abrangencia").saveAsTable(f"{CATALOGO_SILVER}.{SCHEMA}.metas")
 print(f"metas: {spark.table(f'{CATALOGO_SILVER}.{SCHEMA}.metas').count()} linhas")
 
 # COMMAND ----------
@@ -159,11 +163,14 @@ print(f"metas: {spark.table(f'{CATALOGO_SILVER}.{SCHEMA}.metas').count()} linhas
 # MAGIC ## 4. Alunos
 # MAGIC
 # MAGIC Aqui o tratamento é:
+# MAGIC - Unir os dados históricos (ingestão batch) com os eventos mais recentes (ingestão
+# MAGIC   streaming), para que a Silver - e tudo que vem depois dela - reflita as duas fontes
 # MAGIC - Garantir que a proficiência seja numérica (evita comparação errada tipo texto)
 # MAGIC - Descartar linhas sem proficiência (não dá pra saber se o aluno foi alfabetizado sem essa nota)
 # MAGIC - Remover duplicidade de aluno no mesmo ano de forma **determinística**: se houver
-# MAGIC   mais de uma nota válida para o mesmo aluno/ano (ex: reaplicação de prova), fica
-# MAGIC   sempre a de maior peso amostral - e o resultado não muda entre execuções
+# MAGIC   mais de uma nota válida para o mesmo aluno/ano (ex: reaplicação de prova, ou o
+# MAGIC   mesmo aluno aparecendo tanto no batch quanto no streaming), fica sempre a de maior
+# MAGIC   peso amostral - e o resultado não muda entre execuções
 # MAGIC - Criar a coluna `atingiu_ponto_corte`, aplicando a regra oficial do desafio:
 # MAGIC   proficiência maior ou igual a **743 pontos** = criança alfabetizada. Essa é a
 # MAGIC   definição usada pelo próprio Inep para calcular o Indicador Criança Alfabetizada.
@@ -172,9 +179,24 @@ print(f"metas: {spark.table(f'{CATALOGO_SILVER}.{SCHEMA}.metas').count()} linhas
 
 PONTO_DE_CORTE_ALFABETIZACAO = 743
 
-df_alunos_bronze = spark.table(f"{CATALOGO_BRONZE}.{SCHEMA}.alunos").withColumn(
-    "proficiencia", F.col("proficiencia").cast("double")
-)
+TABELA_ALUNOS_STREAMING = f"{CATALOGO_BRONZE}.{SCHEMA}.alunos_streaming"
+
+df_alunos_batch = spark.table(f"{CATALOGO_BRONZE}.{SCHEMA}.alunos")
+
+# A tabela de streaming só existe depois que o notebook ingestao_streaming.py
+# processar pelo menos um evento - por isso a checagem antes de juntar. As duas
+# tabelas têm colunas um pouco diferentes (ex: timestamp_evento só existe no
+# streaming), então o allowMissingColumns preenche com nulo o que faltar em
+# cada lado, em vez de dar erro.
+if spark.catalog.tableExists(TABELA_ALUNOS_STREAMING):
+    df_alunos_streaming = spark.table(TABELA_ALUNOS_STREAMING)
+    df_alunos_bronze = df_alunos_batch.unionByName(df_alunos_streaming, allowMissingColumns=True)
+    print(f"alunos: {df_alunos_batch.count()} linha(s) do batch + {df_alunos_streaming.count()} linha(s) do streaming")
+else:
+    df_alunos_bronze = df_alunos_batch
+    print("alunos: tabela de streaming ainda não existe, seguindo só com os dados do batch")
+
+df_alunos_bronze = df_alunos_bronze.withColumn("proficiencia", F.col("proficiencia").cast("double"))
 
 qtd_antes = df_alunos_bronze.count()
 
@@ -191,7 +213,7 @@ df_alunos_silver = (
     .withColumn("atingiu_ponto_corte", F.col("proficiencia") >= PONTO_DE_CORTE_ALFABETIZACAO)
 )
 
-df_alunos_silver.write.format("delta").mode("overwrite").saveAsTable(f"{CATALOGO_SILVER}.{SCHEMA}.alunos")
+df_alunos_silver.write.format("delta").mode("overwrite").partitionBy("ano").saveAsTable(f"{CATALOGO_SILVER}.{SCHEMA}.alunos")
 
 qtd_depois = spark.table(f"{CATALOGO_SILVER}.{SCHEMA}.alunos").count()
 print(f"alunos: {qtd_antes} linhas na Bronze -> {qtd_depois} linhas na Silver "
@@ -202,32 +224,41 @@ print(f"alunos: {qtd_antes} linhas na Bronze -> {qtd_depois} linhas na Silver "
 # MAGIC %md
 # MAGIC ## 5. Checagens de qualidade
 # MAGIC
-# MAGIC Verificações simples para garantir que o resultado faz sentido antes de seguir
-# MAGIC para a camada Gold. O ideal é que todas as contagens abaixo sejam zero.
+# MAGIC Usa as funções de `quality/validacoes.py` para checar duplicidade, valores
+# MAGIC ausentes e chaves de relacionamento entre as tabelas recém-geradas. O resultado
+# MAGIC de cada checagem é gravado em `quality.alfabetizacao.relatorio_qualidade`, que
+# MAGIC vira o histórico usado para monitorar a pipeline (uma checagem que passou a
+# MAGIC falhar entre uma execução e outra é um sinal de problema na fonte ou no código).
 
 # COMMAND ----------
 
-ufs_sem_diretorio = df_uf_silver.filter(F.col("nome_uf").isNull()).count()
-print(f"UFs sem correspondência no diretório: {ufs_sem_diretorio}")
+resultados_qualidade_silver = [
+    checar_duplicidade(df_uf_silver, ["sigla_uf", "ano", "rede", "serie"], "silver.uf"),
+    checar_valores_ausentes(df_uf_silver, ["nome_uf"], "silver.uf"),
+    checar_duplicidade(df_municipio_silver, ["id_municipio", "ano", "rede", "serie"], "silver.municipio"),
+    checar_valores_ausentes(df_municipio_silver, ["nome_municipio"], "silver.municipio"),
+    checar_chave_estrangeira(df_alunos_silver, df_municipio_diretorio, "id_municipio", "silver.alunos"),
+    checar_valores_ausentes(df_alunos_silver, ["proficiencia"], "silver.alunos"),
+    checar_duplicidade(df_metas_silver, ["abrangencia", "sigla_uf", "id_municipio", "ano_meta"], "silver.metas"),
+]
 
-municipios_sem_diretorio = df_municipio_silver.filter(F.col("nome_municipio").isNull()).count()
-print(f"Municípios sem correspondência no diretório: {municipios_sem_diretorio}")
+# checar_valores_ausentes devolve uma lista (uma checagem por coluna) - achata
+# tudo numa lista só antes de gravar o relatório.
+resultados_qualidade_silver_flat = []
+for resultado in resultados_qualidade_silver:
+    if isinstance(resultado, list):
+        resultados_qualidade_silver_flat.extend(resultado)
+    else:
+        resultados_qualidade_silver_flat.append(resultado)
 
-alunos_sem_municipio_valido = (
-    df_alunos_silver
-    .join(df_municipio_diretorio.select("id_municipio"), on="id_municipio", how="left_anti")
-    .count()
-)
-print(f"Registros de alunos com id_municipio que não existe no diretório: {alunos_sem_municipio_valido}")
-
-duplicados_metas = df_metas_silver.count() - df_metas_silver.dropDuplicates(["abrangencia", "sigla_uf", "id_municipio", "ano_meta"]).count()
-print(f"Linhas duplicadas na tabela de metas: {duplicados_metas}")
+registrar_relatorio(spark, resultados_qualidade_silver_flat, camada="silver")
 
 # COMMAND ----------
 
 # MAGIC %md
 # MAGIC ## Próximos passos
 # MAGIC
-# MAGIC Com Silver pronta, a camada **Gold** vai combinar `alunos` + `municipio` + `metas`
-# MAGIC para gerar os datasets finais de análise: indicador de alfabetização por município,
-# MAGIC comparação entre meta e resultado real, e evolução do indicador ao longo dos anos.
+# MAGIC Com Silver pronta (já refletindo batch + streaming), a camada **Gold** vai
+# MAGIC combinar `alunos` + `municipio` + `metas` para gerar os datasets finais de
+# MAGIC análise: indicador de alfabetização por município, comparação entre meta e
+# MAGIC resultado real, e evolução do indicador ao longo dos anos.
