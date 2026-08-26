@@ -37,7 +37,7 @@ Além dessas, o conjunto `br_bd_diretorios_brasil` fornece tabelas de referênci
 
 **Como os dados são obtidos:**
 - As tabelas menores (metas, município, UF) podem ser baixadas diretamente pelo site da Base dos Dados.
-- A tabela `alunos`, por ser grande, é acessada de forma gratuita via Google BigQuery (é necessário um projeto gratuito no Google Cloud) ou pelo pacote Python `basedosdados`.
+- A tabela `alunos`, por ser grande, é acessada de forma gratuita via Google BigQuery (é necessário um projeto gratuito no Google Cloud), usando o cliente oficial `google-cloud-bigquery` autenticado com uma service account (o pacote `basedosdados` foi testado primeiro, mas exige login interativo no navegador, o que não funciona rodando como Job no Databricks).
 
 **Atenção ao integrar as tabelas**: a coluna que identifica o estado tem nomes diferentes dependendo da tabela (`sigla_uf` nas tabelas de alfabetização, `sigla` no diretório de UF). Essa padronização de nomes é feita na camada Silver, antes de juntar as tabelas.
 
@@ -96,9 +96,10 @@ flowchart LR
 | Ferramenta | Uso no projeto | Por que foi escolhida |
 |---|---|---|
 | Databricks | Processamento e armazenamento das camadas Bronze/Silver/Gold | Reúne processamento batch e streaming (Spark) e armazenamento em Delta Lake na mesma plataforma |
-| Azure | Nuvem onde o ambiente Databricks está hospedado | Integração nativa com Databricks |
+| Unity Catalog | Catálogo de dados (catálogo/schema/tabela) | Organiza Bronze/Silver/Gold/quality como catálogos separados, com controle de acesso |
 | Delta Lake | Formato de armazenamento das tabelas | Permite versionamento e leitura/escrita eficiente, ideal para a Arquitetura Medalhão |
-| Base dos Dados (`basedosdados`) | Acesso às tabelas originais do INEP | Fonte de dados oficial indicada pelo desafio, disponível via BigQuery |
+| Base dos Dados (BigQuery) | Fonte das tabelas originais do INEP | Fonte de dados oficial indicada pelo desafio |
+| `google-cloud-bigquery` + service account | Consulta às tabelas da Base dos Dados a partir do Databricks | Autenticação não-interativa (sem navegador), necessária para rodar como Job - o pacote `basedosdados` não funciona nesse cenário |
 
 ## 5. Decisões arquiteturais
 

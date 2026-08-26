@@ -4,9 +4,9 @@ Este arquivo registra as principais decisões tomadas durante o desenvolvimento,
 
 ## Nuvem e ferramentas
 
-**Decisão**: usar Databricks rodando sobre Azure.
+**Decisão**: usar Databricks (workspace hospedado na AWS, região `us-east-2`) com Unity Catalog.
 
-**Por quê**: o Databricks já oferece de forma nativa os três pilares que o desafio pede - armazenamento em formato Delta (bom para a Arquitetura Medalhão), processamento em lote e em streaming na mesma plataforma (Spark Structured Streaming), e um catálogo de dados (Unity Catalog) para organizar as camadas Bronze, Silver e Gold com controle de acesso.
+**Por quê**: o Databricks já oferece de forma nativa os três pilares que o desafio pede - armazenamento em formato Delta (bom para a Arquitetura Medalhão), processamento em lote e em streaming na mesma plataforma (Spark Structured Streaming), e um catálogo de dados (Unity Catalog) para organizar as camadas Bronze, Silver e Gold com controle de acesso. A nuvem por trás do Databricks (AWS, neste caso) é praticamente transparente para o código - a arquitetura da solução não muda se o workspace estivesse na Azure.
 
 ## Fonte de dados
 
@@ -18,7 +18,7 @@ Este arquivo registra as principais decisões tomadas durante o desenvolvimento,
 **Tabelas complementares** (dataset `br_bd_diretorios_brasil`), usadas para enriquecer os dados com nome oficial de município/UF:
 - `uf`, `municipio`
 
-**Como é acessado**: pacote Python `basedosdados`, que consulta o BigQuery. As tabelas pequenas (metas, município, UF) também podem ser baixadas direto pelo site, sem custo. A tabela `alunos`, por ser grande (quase 4 milhões de linhas), exige um projeto gratuito no Google Cloud para ser consultada via BigQuery.
+**Como é acessado**: cliente oficial `google-cloud-bigquery`, autenticado com uma service account do GCP (ver seção "Teste de ponta a ponta" mais abaixo - o pacote `basedosdados` foi tentado primeiro, mas não funciona sem navegador, o que inviabiliza rodar como Job no Databricks). As tabelas pequenas (metas, município, UF) também podem ser baixadas direto pelo site da Base dos Dados, sem custo. A tabela `alunos`, por ser grande (quase 4 milhões de linhas), exige um projeto do Google Cloud para ser consultada via BigQuery.
 
 **Ponto de atenção identificado**: a coluna que representa a sigla do estado tem nomes diferentes entre as tabelas (`sigla_uf` nas tabelas de alfabetização, `sigla` no diretório de UF). Essa diferença precisa ser corrigida na camada Silver antes de juntar as tabelas.
 
@@ -88,6 +88,22 @@ Este arquivo registra as principais decisões tomadas durante o desenvolvimento,
 **Decisão**: só as tabelas com volume relevante e uma coluna de filtro natural foram particionadas - `silver.alunos` por `ano`, `silver.metas` por `abrangencia`, `gold.indicador_municipio` e `gold.comparacao_meta_resultado` por `sigla_uf`/`abrangencia`. Tabelas de dimensão pequenas (`uf`, `municipio`, `indicador_uf`, `indicador_brasil`) ficaram sem partição de propósito.
 
 **Por quê**: particionar tabela pequena cria muitos arquivos minúsculos e piora a performance em vez de ajudar - só vale a pena quando a tabela é grande e a coluna de partição é um filtro comum nas consultas.
+
+## Teste de ponta a ponta no Databricks
+
+**O que foi feito**: os quatro notebooks (Bronze, Silver, Gold) e o módulo `quality/validacoes.py` foram rodados de verdade no workspace do Databricks, como Jobs, até a pipeline completa funcionar sem erros - não só revisados por leitura. Isso encontrou uma sequência de bugs reais que não apareceriam só lendo o código:
+
+1. **`basedosdados` não funciona sem navegador**: o pacote autentica no Google abrindo uma aba interativa - impossível num cluster. Trocado por `google-cloud-bigquery` direto, autenticado com uma **service account** dedicada (só com permissão de rodar query no BigQuery - `roles/bigquery.jobUser` + `roles/bigquery.readSessionUser`), cuja chave fica guardada como secret do Databricks (`tech-challenge-gcp.bigquery-key`), nunca em texto puro no notebook ou no repositório.
+2. **Conflito de versão do protobuf**: a instalação do pacote antigo (`basedosdados`) puxava uma versão de protobuf incompatível com a já carregada pelo kernel - resolvido com `dbutils.library.restartPython()` logo após o `%pip install`.
+3. **`CREATE SCHEMA` sem o catálogo existir**: no Unity Catalog, `CREATE SCHEMA IF NOT EXISTS bronze.alfabetizacao` falha se o catálogo `bronze` não existir ainda - faltava um `CREATE CATALOG IF NOT EXISTS` antes, em todos os notebooks que criam schema (Bronze, Silver, Gold, `registrar_relatorio`).
+4. **`quality/validacoes.py` não era importável fora de um Databricks Repo**: com o cabeçalho de notebook (`# Databricks notebook source`), o Databricks trata o arquivo como notebook, não como módulo Python - por isso não dava para fazer `from quality.validacoes import ...`. Corrigido de duas formas: o arquivo virou um módulo Python comum (sem formatação de notebook), e os notebooks de Silver/Gold agora adicionam a raiz do repositório ao `sys.path` manualmente (a partir do próprio caminho do notebook), em vez de depender do Databricks Repos fazer isso sozinho - funciona tanto rodando via Repo quanto via import direto no Workspace.
+5. **Metas com edição duplicada**: a tabela `meta_alfabetizacao_municipio` (e as outras duas de meta) tem **duas edições publicadas** para o mesmo município/rede (uma de `ano=2023` e outra de `ano=2024`, confirmado direto no BigQuery: exatamente o dobro de linhas esperado). Sem tratar isso, a meta aparecia duplicada depois de desempilhada por ano. Corrigido mantendo só a edição mais recente (`manter_edicao_mais_recente`, maior `ano`) antes de desempilhar.
+6. **Coluna duplicada na Gold**: como `silver.metas` é a união de Brasil/UF/Município, toda linha carrega tanto `sigla_uf` quanto `id_municipio` (nula quando não se aplica). No join de comparação por município (que junta só por `id_municipio`), a `sigla_uf` nula da meta colidia com a `sigla_uf` real do indicador, gerando `COLUMN_ALREADY_EXISTS` na escrita. Corrigido descartando, antes do join, a coluna de geografia que não é a chave usada.
+7. **Checagem de qualidade incompleta**: duas checagens de duplicidade (`silver.metas` e `gold.comparacao_meta_resultado`) tinham chave incompleta (faltava `rede` numa, `ano` na outra) - davam falso positivo de duplicidade mesmo com os dados corretos. Ajustadas para refletir a chave real de cada tabela.
+
+**Por quê registrar isso**: nenhum desses bugs seria pego só lendo o código com atenção - todos só apareceram rodando contra dados e infraestrutura reais. É a evidência concreta de que a pipeline foi testada de ponta a ponta, não só desenhada no papel.
+
+**Resultado final confirmado**: Bronze com as 8 tabelas (incluindo `alunos` com as duas edições, ~3,35 milhões de linhas juntas), Silver com as 4 tabelas tratadas, Gold com as 4 tabelas analíticas (`indicador_municipio` com 10.388 linhas, `indicador_uf` com 49, `indicador_brasil` com 2, `comparacao_meta_resultado` com 70.686), e todas as checagens de `quality.alfabetizacao.relatorio_qualidade` passando.
 
 ## Decisões ainda em aberto
 
