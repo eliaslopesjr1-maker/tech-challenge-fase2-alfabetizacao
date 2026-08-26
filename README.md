@@ -105,6 +105,8 @@ flowchart LR
 
 O detalhamento de cada decisão tomada no projeto, com a justificativa, está registrado em [`docs/architecture/decisoes.md`](docs/architecture/decisoes.md) - incluindo escolha de ferramentas, estrutura de pastas, fluxo de Git e pontos que ainda estão em aberto.
 
+Os três principais trade-offs considerados - **batch vs. streaming**, **data lake vs. data warehouse** e **custo vs. performance** - estão detalhados na seção ["Trade-offs considerados"](docs/architecture/decisoes.md#trade-offs-considerados) desse arquivo.
+
 ## 6. Qualidade de dados
 
 As funções de validação ficam em [`quality/validacoes.py`](quality/validacoes.py) e são chamadas pelos notebooks de Silver e Gold ao final de cada execução:
