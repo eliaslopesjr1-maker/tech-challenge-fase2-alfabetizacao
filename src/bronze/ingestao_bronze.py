@@ -6,14 +6,27 @@
 # MAGIC uma cópia "crua" (sem nenhum tratamento) no Databricks. Essa é a camada **Bronze**
 # MAGIC da Arquitetura Medalhão: aqui os dados ficam exatamente como vieram da fonte,
 # MAGIC servindo como histórico e ponto de partida para as próximas camadas (Silver e Gold).
+# MAGIC
+# MAGIC As tabelas da Base dos Dados são views/tabelas públicas no projeto `basedosdados`
+# MAGIC do BigQuery. Em vez do pacote Python `basedosdados` (que autentica abrindo um
+# MAGIC navegador - inviável dentro de um cluster), a consulta é feita com o cliente
+# MAGIC oficial `google-cloud-bigquery`, autenticado com uma service account dedicada
+# MAGIC (sem acesso a nada além de rodar consultas de leitura no BigQuery).
 
 # COMMAND ----------
 
-# MAGIC %pip install basedosdados
+# MAGIC %pip install google-cloud-bigquery google-cloud-bigquery-storage db-dtypes
 
 # COMMAND ----------
 
-import basedosdados as bd
+dbutils.library.restartPython()
+
+# COMMAND ----------
+
+import os
+
+from google.cloud import bigquery
+from google.oauth2 import service_account
 from pyspark.sql.functions import current_timestamp, lit
 
 # COMMAND ----------
@@ -25,7 +38,9 @@ from pyspark.sql.functions import current_timestamp, lit
 # MAGIC informar um projeto do Google Cloud (gratuito) que será "cobrado" pela consulta
 # MAGIC (o Google dá 1 TB de consulta grátis por mês, o que é mais do que suficiente aqui).
 # MAGIC
-# MAGIC Substitua o valor abaixo pelo ID do seu projeto no Google Cloud.
+# MAGIC A autenticação usa a chave de uma service account guardada como secret do
+# MAGIC Databricks (scope `tech-challenge-gcp`, secret `bigquery-key`) - nunca em texto
+# MAGIC puro no notebook ou no repositório.
 
 # COMMAND ----------
 
@@ -34,6 +49,15 @@ billing_project_id = dbutils.widgets.get("billing_project_id")
 
 CATALOGO_BRONZE = "bronze"
 SCHEMA_BRONZE = "alfabetizacao"
+PROJETO_BASE_DOS_DADOS = "basedosdados"
+
+_chave_service_account = dbutils.secrets.get(scope="tech-challenge-gcp", key="bigquery-key")
+_caminho_credenciais = "/tmp/gcp_bigquery_key.json"
+with open(_caminho_credenciais, "w") as _arquivo_credenciais:
+    _arquivo_credenciais.write(_chave_service_account)
+
+credenciais_gcp = service_account.Credentials.from_service_account_file(_caminho_credenciais)
+cliente_bigquery = bigquery.Client(project=billing_project_id, credentials=credenciais_gcp)
 
 # COMMAND ----------
 
@@ -70,16 +94,16 @@ tabelas_para_ingerir = [
 
 # COMMAND ----------
 
+# CREATE SCHEMA só cria o schema dentro de um catálogo que já existe - o
+# catálogo (nível acima, no Unity Catalog) precisa ser criado à parte.
+spark.sql(f"CREATE CATALOG IF NOT EXISTS {CATALOGO_BRONZE}")
 spark.sql(f"CREATE SCHEMA IF NOT EXISTS {CATALOGO_BRONZE}.{SCHEMA_BRONZE}")
 
 for tabela in tabelas_para_ingerir:
     print(f"Baixando {tabela['dataset_id']}.{tabela['table_id']}...")
 
-    df_pandas = bd.read_table(
-        dataset_id=tabela["dataset_id"],
-        table_id=tabela["table_id"],
-        billing_project_id=billing_project_id,
-    )
+    query = f"SELECT * FROM `{PROJETO_BASE_DOS_DADOS}.{tabela['dataset_id']}.{tabela['table_id']}`"
+    df_pandas = cliente_bigquery.query(query).to_dataframe()
 
     df_spark = (
         spark.createDataFrame(df_pandas)

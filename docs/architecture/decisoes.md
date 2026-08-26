@@ -4,9 +4,9 @@ Este arquivo registra as principais decisões tomadas durante o desenvolvimento,
 
 ## Nuvem e ferramentas
 
-**Decisão**: usar Databricks rodando sobre Azure.
+**Decisão**: usar Databricks (workspace hospedado na AWS, região `us-east-2`) com Unity Catalog.
 
-**Por quê**: o Databricks já oferece de forma nativa os três pilares que o desafio pede - armazenamento em formato Delta (bom para a Arquitetura Medalhão), processamento em lote e em streaming na mesma plataforma (Spark Structured Streaming), e um catálogo de dados (Unity Catalog) para organizar as camadas Bronze, Silver e Gold com controle de acesso.
+**Por quê**: o Databricks já oferece de forma nativa os três pilares que o desafio pede - armazenamento em formato Delta (bom para a Arquitetura Medalhão), processamento em lote e em streaming na mesma plataforma (Spark Structured Streaming), e um catálogo de dados (Unity Catalog) para organizar as camadas Bronze, Silver e Gold com controle de acesso. A nuvem por trás do Databricks (AWS, neste caso) é praticamente transparente para o código - a arquitetura da solução não muda se o workspace estivesse na Azure.
 
 ## Fonte de dados
 
@@ -18,7 +18,7 @@ Este arquivo registra as principais decisões tomadas durante o desenvolvimento,
 **Tabelas complementares** (dataset `br_bd_diretorios_brasil`), usadas para enriquecer os dados com nome oficial de município/UF:
 - `uf`, `municipio`
 
-**Como é acessado**: pacote Python `basedosdados`, que consulta o BigQuery. As tabelas pequenas (metas, município, UF) também podem ser baixadas direto pelo site, sem custo. A tabela `alunos`, por ser grande (quase 4 milhões de linhas), exige um projeto gratuito no Google Cloud para ser consultada via BigQuery.
+**Como é acessado**: cliente oficial `google-cloud-bigquery`, autenticado com uma service account do GCP (ver seção "Teste de ponta a ponta" mais abaixo - o pacote `basedosdados` foi tentado primeiro, mas não funciona sem navegador, o que inviabiliza rodar como Job no Databricks). As tabelas pequenas (metas, município, UF) também podem ser baixadas direto pelo site da Base dos Dados, sem custo. A tabela `alunos`, por ser grande (quase 4 milhões de linhas), exige um projeto do Google Cloud para ser consultada via BigQuery.
 
 **Ponto de atenção identificado**: a coluna que representa a sigla do estado tem nomes diferentes entre as tabelas (`sigla_uf` nas tabelas de alfabetização, `sigla` no diretório de UF). Essa diferença precisa ser corrigida na camada Silver antes de juntar as tabelas.
 
@@ -63,8 +63,53 @@ Este arquivo registra as principais decisões tomadas durante o desenvolvimento,
 
 **Como usar**: o ID desse projeto (`tech-challenge-alfabet-3340`) deve ser informado no widget `billing_project_id` dos notebooks `ingestao_bronze.py` ao rodar no Databricks.
 
+## União de alunos batch + streaming na Silver
+
+**Decisão**: o notebook `tratamento_silver.py` agora lê `bronze.alfabetizacao.alunos` (batch) e, se existir, `bronze.alfabetizacao.alunos_streaming` também, unindo as duas com `unionByName(allowMissingColumns=True)` antes de aplicar a regra do ponto de corte.
+
+**Por quê**: antes dessa mudança, os dados que chegavam pelo Auto Loader ficavam só na Bronze e nunca alimentavam Silver/Gold - a ingestão em streaming existia, mas não tinha efeito nenhum no resultado final. A checagem `spark.catalog.tableExists` evita erro em quem ainda não rodou o notebook de streaming nenhuma vez. `allowMissingColumns=True` é necessário porque a tabela de streaming não tem exatamente as mesmas colunas da tabela batch (ex: `timestamp_evento`).
+
+## Scripts de qualidade em `quality/`
+
+**Decisão**: as checagens de qualidade (antes só `print` soltos no fim do notebook Silver) viraram funções reutilizáveis em `quality/validacoes.py` (`checar_duplicidade`, `checar_valores_ausentes`, `checar_chave_estrangeira`), chamadas tanto pela Silver quanto pela Gold. O resultado de cada checagem é gravado em `quality.alfabetizacao.relatorio_qualidade` via `registrar_relatorio`.
+
+**Por quê**: o desafio pede scripts de validação como artefato do repositório, não só prints dentro de um notebook. Gravar o resultado numa tabela (em vez de só imprimir) também é o que permite consultar o histórico de qualidade depois - vira a base do monitoramento pedido no desafio.
+
+## Camada Gold
+
+**Decisão**: o indicador de alfabetização é **calculado a partir dos microdados de alunos** (`silver.alunos`, já com batch + streaming unidos), agregado em três níveis - `gold.indicador_municipio`, `gold.indicador_uf`, `gold.indicador_brasil` -, e comparado com as metas oficiais em `gold.comparacao_meta_resultado` (uma linha por local x ano da meta, de 2024 a 2030, com a diferença até cada meta da trajetória).
+
+**Por quê**: calcular o indicador nós mesmos, em vez de usar uma coluna de indicador pronta que porventura exista nas tabelas `uf`/`municipio` da Base dos Dados, é o que faz a Gold refletir dados novos vindos do streaming - se o indicador fosse só uma cópia de um valor já calculado pelo Inep (uma foto fixa da pesquisa de 2023), o streaming nunca apareceria no resultado final, e a "pipeline híbrida" seria híbrida só até a Bronze.
+
+**Ponto de atenção**: o cálculo não abre o indicador por rede de ensino (usa todos os alunos avaliados do local), porque essa coluna não é usada em nenhum outro ponto já revisado do código de alunos - ao comparar com a meta (que tem uma linha por rede), a mesma taxa calculada é comparada com a meta de cada rede. Se ao rodar contra os dados reais fizer sentido abrir por rede, ajustar `calcular_indicador` para incluir essa coluna no agrupamento.
+
+## Particionamento das tabelas (FinOps)
+
+**Decisão**: só as tabelas com volume relevante e uma coluna de filtro natural foram particionadas - `silver.alunos` por `ano`, `silver.metas` por `abrangencia`, `gold.indicador_municipio` e `gold.comparacao_meta_resultado` por `sigla_uf`/`abrangencia`. Tabelas de dimensão pequenas (`uf`, `municipio`, `indicador_uf`, `indicador_brasil`) ficaram sem partição de propósito.
+
+**Por quê**: particionar tabela pequena cria muitos arquivos minúsculos e piora a performance em vez de ajudar - só vale a pena quando a tabela é grande e a coluna de partição é um filtro comum nas consultas.
+
+## Teste de ponta a ponta no Databricks
+
+**O que foi feito**: os quatro notebooks (Bronze, Silver, Gold) e o módulo `quality/validacoes.py` foram rodados de verdade no workspace do Databricks, como Jobs, até a pipeline completa funcionar sem erros - não só revisados por leitura. Isso encontrou uma sequência de bugs reais que não apareceriam só lendo o código:
+
+1. **`basedosdados` não funciona sem navegador**: o pacote autentica no Google abrindo uma aba interativa - impossível num cluster. Trocado por `google-cloud-bigquery` direto, autenticado com uma **service account** dedicada (só com permissão de rodar query no BigQuery - `roles/bigquery.jobUser` + `roles/bigquery.readSessionUser`), cuja chave fica guardada como secret do Databricks (`tech-challenge-gcp.bigquery-key`), nunca em texto puro no notebook ou no repositório.
+2. **Conflito de versão do protobuf**: a instalação do pacote antigo (`basedosdados`) puxava uma versão de protobuf incompatível com a já carregada pelo kernel - resolvido com `dbutils.library.restartPython()` logo após o `%pip install`.
+3. **`CREATE SCHEMA` sem o catálogo existir**: no Unity Catalog, `CREATE SCHEMA IF NOT EXISTS bronze.alfabetizacao` falha se o catálogo `bronze` não existir ainda - faltava um `CREATE CATALOG IF NOT EXISTS` antes, em todos os notebooks que criam schema (Bronze, Silver, Gold, `registrar_relatorio`).
+4. **`quality/validacoes.py` não era importável fora de um Databricks Repo**: com o cabeçalho de notebook (`# Databricks notebook source`), o Databricks trata o arquivo como notebook, não como módulo Python - por isso não dava para fazer `from quality.validacoes import ...`. Corrigido de duas formas: o arquivo virou um módulo Python comum (sem formatação de notebook), e os notebooks de Silver/Gold agora adicionam a raiz do repositório ao `sys.path` manualmente (a partir do próprio caminho do notebook), em vez de depender do Databricks Repos fazer isso sozinho - funciona tanto rodando via Repo quanto via import direto no Workspace.
+5. **Metas com edição duplicada**: a tabela `meta_alfabetizacao_municipio` (e as outras duas de meta) tem **duas edições publicadas** para o mesmo município/rede (uma de `ano=2023` e outra de `ano=2024`, confirmado direto no BigQuery: exatamente o dobro de linhas esperado). Sem tratar isso, a meta aparecia duplicada depois de desempilhada por ano. Corrigido mantendo só a edição mais recente (`manter_edicao_mais_recente`, maior `ano`) antes de desempilhar.
+6. **Coluna duplicada na Gold**: como `silver.metas` é a união de Brasil/UF/Município, toda linha carrega tanto `sigla_uf` quanto `id_municipio` (nula quando não se aplica). No join de comparação por município (que junta só por `id_municipio`), a `sigla_uf` nula da meta colidia com a `sigla_uf` real do indicador, gerando `COLUMN_ALREADY_EXISTS` na escrita. Corrigido descartando, antes do join, a coluna de geografia que não é a chave usada.
+7. **Checagem de qualidade incompleta**: duas checagens de duplicidade (`silver.metas` e `gold.comparacao_meta_resultado`) tinham chave incompleta (faltava `rede` numa, `ano` na outra) - davam falso positivo de duplicidade mesmo com os dados corretos. Ajustadas para refletir a chave real de cada tabela.
+8. **Schema da tabela `silver.alunos` não podia mudar**: como essa tabela é recalculada do zero a cada execução (`mode("overwrite")`), e só ganha a coluna `timestamp_evento` quando existem dados de streaming unidos ao batch, a segunda execução (já com streaming) falhou com `DELTA_METADATA_MISMATCH` - o Delta, por padrão, não deixa o schema mudar nem em modo overwrite. Corrigido com `.option("overwriteSchema", "true")`.
+
+**Por quê registrar isso**: nenhum desses bugs seria pego só lendo o código com atenção - todos só apareceram rodando contra dados e infraestrutura reais. É a evidência concreta de que a pipeline foi testada de ponta a ponta, não só desenhada no papel.
+
+**Resultado final confirmado - inclusive o streaming**: Bronze com as 8 tabelas (incluindo `alunos` com as duas edições, ~3,35 milhões de linhas) mais `alunos_streaming` (5 eventos simulados via `simulador_eventos_streaming.py` + Auto Loader). Rodando a Silver de novo depois do streaming, os **5 eventos apareceram unidos aos alunos do batch** (`silver.alunos`: 3.354.666 linhas totais, 5 vindas do streaming) - confirma que a cadeia streaming → Bronze → Silver → Gold funciona de ponta a ponta, não só na teoria. Gold com as 4 tabelas analíticas (`indicador_municipio` com 10.388 linhas, `indicador_uf` com 49, `indicador_brasil` com 2, `comparacao_meta_resultado` com 70.686), e todas as checagens de `quality.alfabetizacao.relatorio_qualidade` passando.
+
+**Volumes do Unity Catalog**: o streaming usa três Volumes gerenciados (`bronze.alfabetizacao.landing_streaming`, `.checkpoints`, `.schema_location`) que precisam existir antes de rodar - criados manualmente (`CREATE VOLUME`) já que os notebooks não criam Volumes sozinhos, só schemas/catálogos.
+
 ## Decisões ainda em aberto
 
-- Formato final dos datasets da camada **Gold**
-- Estratégia de monitoramento mais ampla (além do que já existe no notebook de streaming) e como isso vai ser demonstrado
-- Como a otimização de custos (FinOps) será aplicada e documentada
+- Vídeo executivo (até 5 minutos)
+- Enriquecimento com fontes externas (Censo Escolar, IBGE, Atlas do Desenvolvimento Humano) - opcional
+- A estimativa de custo no README (seção 7) é qualitativa/por faixa, não um valor exato em R$ - refinar depois de rodar a pipeline de verdade e ver o tamanho real do cluster e a frequência de execução

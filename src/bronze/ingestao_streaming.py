@@ -30,6 +30,12 @@ caminho_schema_location = dbutils.widgets.get("caminho_schema_location")
 
 TABELA_DESTINO = f"{CATALOGO_BRONZE}.{SCHEMA_BRONZE}.alunos_streaming"
 
+# Um caminho /Volumes/... precisa que o Volume (objeto do Unity Catalog) já
+# exista - uma pasta comum não é suficiente. Cria os Volumes padrão usados
+# pelos widgets acima; se os caminhos forem customizados, crie-os à parte.
+spark.sql(f"CREATE VOLUME IF NOT EXISTS {CATALOGO_BRONZE}.{SCHEMA_BRONZE}.checkpoints")
+spark.sql(f"CREATE VOLUME IF NOT EXISTS {CATALOGO_BRONZE}.{SCHEMA_BRONZE}.schema_location")
+
 # COMMAND ----------
 
 # MAGIC %md

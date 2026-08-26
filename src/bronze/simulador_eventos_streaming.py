@@ -34,6 +34,10 @@ caminho_landing = dbutils.widgets.get("caminho_landing")
 quantidade_eventos = int(dbutils.widgets.get("quantidade_eventos"))
 intervalo_segundos = int(dbutils.widgets.get("intervalo_segundos"))
 
+# Um caminho /Volumes/... precisa que o Volume (objeto do Unity Catalog) já
+# exista - uma pasta comum não é suficiente. Cria o Volume padrão usado pelo
+# widget acima; se o caminho for customizado para outro Volume, crie-o à parte.
+spark.sql(f"CREATE VOLUME IF NOT EXISTS {CATALOGO_BRONZE}.{SCHEMA_BRONZE}.landing_streaming")
 dbutils.fs.mkdirs(caminho_landing)
 
 # COMMAND ----------
