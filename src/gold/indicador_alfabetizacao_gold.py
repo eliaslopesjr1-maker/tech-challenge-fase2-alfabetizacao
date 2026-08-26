@@ -120,6 +120,12 @@ df_indicador_municipio.write.format("delta").mode("overwrite").partitionBy("sigl
 df_indicador_uf.write.format("delta").mode("overwrite").saveAsTable(f"{CATALOGO_GOLD}.{SCHEMA}.indicador_uf")
 df_indicador_brasil.write.format("delta").mode("overwrite").saveAsTable(f"{CATALOGO_GOLD}.{SCHEMA}.indicador_brasil")
 
+# OPTIMIZE + ZORDER só em indicador_municipio: é a tabela grande (uma linha
+# por município/ano); indicador_uf e indicador_brasil são pequenas demais
+# para o comando trazer qualquer ganho. Ordena por id_municipio/ano, as
+# colunas mais usadas para localizar um registro específico ou comparar anos.
+spark.sql(f"OPTIMIZE {CATALOGO_GOLD}.{SCHEMA}.indicador_municipio ZORDER BY (id_municipio, ano)")
+
 print(f"indicador_municipio: {df_indicador_municipio.count()} linhas")
 print(f"indicador_uf: {df_indicador_uf.count()} linhas")
 print(f"indicador_brasil: {df_indicador_brasil.count()} linhas")

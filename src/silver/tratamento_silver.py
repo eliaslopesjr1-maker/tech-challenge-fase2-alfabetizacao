@@ -252,6 +252,12 @@ df_alunos_silver = (
 # timestamp_evento quando existem dados de streaming unidos ao batch).
 df_alunos_silver.write.format("delta").mode("overwrite").option("overwriteSchema", "true").partitionBy("ano").saveAsTable(f"{CATALOGO_SILVER}.{SCHEMA}.alunos")
 
+# OPTIMIZE compacta os arquivos pequenos gerados pelo overwrite em arquivos
+# maiores, e o ZORDER BY organiza fisicamente os dados por id_municipio -
+# a coluna mais usada em filtros e joins (Gold, checagens de qualidade) -
+# para que consultas que filtram por município leiam menos dados.
+spark.sql(f"OPTIMIZE {CATALOGO_SILVER}.{SCHEMA}.alunos ZORDER BY (id_municipio)")
+
 qtd_depois = spark.table(f"{CATALOGO_SILVER}.{SCHEMA}.alunos").count()
 print(f"alunos: {qtd_antes} linhas na Bronze -> {qtd_depois} linhas na Silver "
       f"({qtd_antes - qtd_depois} descartadas por duplicidade ou falta de nota)")

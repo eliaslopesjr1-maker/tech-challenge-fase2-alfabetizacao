@@ -97,6 +97,14 @@ Este arquivo registra as principais decisões tomadas durante o desenvolvimento,
 
 **Por quê**: particionar tabela pequena cria muitos arquivos minúsculos e piora a performance em vez de ajudar - só vale a pena quando a tabela é grande e a coluna de partição é um filtro comum nas consultas.
 
+## Otimização de queries (OPTIMIZE + ZORDER)
+
+**Decisão**: `tratamento_silver.py` e `indicador_alfabetizacao_gold.py` rodam `OPTIMIZE <tabela> ZORDER BY (id_municipio)` (na Gold, `ZORDER BY (id_municipio, ano)`) logo após escrever `silver.alunos` e `gold.indicador_municipio` - as tabelas onde consultas mais filtram/juntam por município.
+
+**Por quê**: `id_municipio` é a chave mais usada em joins (Gold) e checagens de qualidade (chave estrangeira); ordenar fisicamente os dados por ela reduz quanto cada consulta precisa ler.
+
+**Testado de verdade**: rodando via API do SQL Warehouse contra `silver.alunos` (3.354.666 linhas), o `OPTIMIZE` retornou sucesso mas com `numFilesAdded: 0` / `numFilesRemoved: 0` - o próprio Databricks decidiu que não havia nada a reorganizar, porque a tabela já tem só 2 arquivos (~35 MB), bem abaixo do limiar (`minCubeSize`, ~100 GB) que o otimizador usa para decidir se vale a pena reescrever os dados. Não é um bug: é o comportamento correto e desejado de FinOps - o comando já está no pipeline e passa a compactar/reordenar de verdade conforme o volume de dados crescer, sem gastar processamento hoje à toa.
+
 ## Teste de ponta a ponta no Databricks
 
 **O que foi feito**: os quatro notebooks (Bronze, Silver, Gold) e o módulo `quality/validacoes.py` foram rodados de verdade no workspace do Databricks, como Jobs, até a pipeline completa funcionar sem erros - não só revisados por leitura. Isso encontrou uma sequência de bugs reais que não apareceriam só lendo o código:
