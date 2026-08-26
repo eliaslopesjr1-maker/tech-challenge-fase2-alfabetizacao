@@ -21,7 +21,18 @@
 
 # COMMAND ----------
 
+import os
+import sys
+
 from pyspark.sql import functions as F
+
+# Ver comentário equivalente em src/silver/tratamento_silver.py: adiciona a
+# raiz do repositório ao sys.path, necessário para importar quality/validacoes.py
+# tanto rodando via Databricks Repos quanto via import direto no Workspace.
+_caminho_notebook = dbutils.notebook.entry_point.getDbutils().notebook().getContext().notebookPath().get()
+_raiz_repositorio = "/Workspace" + os.path.dirname(os.path.dirname(os.path.dirname(_caminho_notebook)))
+if _raiz_repositorio not in sys.path:
+    sys.path.insert(0, _raiz_repositorio)
 
 from quality.validacoes import checar_duplicidade, checar_valores_ausentes, checar_chave_estrangeira, registrar_relatorio
 
@@ -29,6 +40,9 @@ CATALOGO_SILVER = "silver"
 CATALOGO_GOLD = "gold"
 SCHEMA = "alfabetizacao"
 
+# CREATE SCHEMA só cria o schema dentro de um catálogo que já existe - o
+# catálogo (nível acima, no Unity Catalog) precisa ser criado à parte.
+spark.sql(f"CREATE CATALOG IF NOT EXISTS {CATALOGO_GOLD}")
 spark.sql(f"CREATE SCHEMA IF NOT EXISTS {CATALOGO_GOLD}.{SCHEMA}")
 
 # COMMAND ----------
@@ -130,10 +144,18 @@ df_metas_silver = spark.table(f"{CATALOGO_SILVER}.{SCHEMA}.metas")
 
 
 def comparar_com_meta(df_indicador, df_metas, colunas_join, abrangencia):
-    # df_metas também tem uma coluna "ano" (o ano da medição usada como base da
-    # meta) que colidiria com o "ano" do indicador calculado - descartada aqui
-    # porque o "ano" do indicador já identifica a que medição a linha se refere.
-    df_metas_filtrado = df_metas.filter(F.col("abrangencia") == abrangencia).drop("ano")
+    # df_metas vem da união de Brasil/UF/Município (allowMissingColumns=True),
+    # então toda linha carrega tanto "sigla_uf" quanto "id_municipio" (nula
+    # quando não se aplica àquele nível) - sem descartar a que não é chave do
+    # join, ela colidiria com a coluna de mesmo nome já presente no indicador.
+    # "ano" também é descartada pelo mesmo motivo (colide com o "ano" do
+    # indicador, que já identifica a que medição a linha se refere).
+    colunas_geo_nao_usadas = {"sigla_uf", "id_municipio"} - set(colunas_join)
+    df_metas_filtrado = (
+        df_metas
+        .filter(F.col("abrangencia") == abrangencia)
+        .drop("ano", *colunas_geo_nao_usadas)
+    )
 
     return (
         df_indicador
@@ -189,9 +211,13 @@ resultados_qualidade_gold = [
     checar_valores_ausentes(df_indicador_municipio, ["taxa_alfabetizacao_calculada"], "gold.indicador_municipio"),
     checar_chave_estrangeira(df_indicador_municipio, df_localizacao_municipio, "id_municipio", "gold.indicador_municipio"),
     checar_duplicidade(df_indicador_uf, ["sigla_uf", "ano"], "gold.indicador_uf"),
+    # "ano" (ano da medição, ex: 2023 ou 2024) entra na chave junto com
+    # "ano_meta" (o ano da meta comparada) - a fonte de alunos tem mais de uma
+    # edição/ano de avaliação, e cada uma é comparada contra as 7 metas
+    # (2024-2030), então é esperado ter várias linhas por local/rede.
     checar_duplicidade(
         df_comparacao_meta_resultado,
-        ["abrangencia", "id_municipio", "sigla_uf", "ano_meta", "rede"],
+        ["abrangencia", "id_municipio", "sigla_uf", "ano", "ano_meta", "rede"],
         "gold.comparacao_meta_resultado",
     ),
 ]
