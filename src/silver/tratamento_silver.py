@@ -247,7 +247,10 @@ df_alunos_silver = (
     .withColumn("atingiu_ponto_corte", F.col("proficiencia") >= PONTO_DE_CORTE_ALFABETIZACAO)
 )
 
-df_alunos_silver.write.format("delta").mode("overwrite").partitionBy("ano").saveAsTable(f"{CATALOGO_SILVER}.{SCHEMA}.alunos")
+# overwriteSchema é necessário porque essa tabela é recalculada do zero a cada
+# execução, e o schema pode variar entre execuções (ex: só tem a coluna
+# timestamp_evento quando existem dados de streaming unidos ao batch).
+df_alunos_silver.write.format("delta").mode("overwrite").option("overwriteSchema", "true").partitionBy("ano").saveAsTable(f"{CATALOGO_SILVER}.{SCHEMA}.alunos")
 
 qtd_depois = spark.table(f"{CATALOGO_SILVER}.{SCHEMA}.alunos").count()
 print(f"alunos: {qtd_antes} linhas na Bronze -> {qtd_depois} linhas na Silver "
