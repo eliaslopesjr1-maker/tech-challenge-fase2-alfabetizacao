@@ -1,21 +1,21 @@
-# Databricks notebook source
-# MAGIC %md
-# MAGIC # Validações de qualidade de dados
-# MAGIC
-# MAGIC Funções reutilizadas pelos notebooks de Silver e Gold para checar duplicidade,
-# MAGIC valores ausentes e consistência entre tabelas (chaves de relacionamento).
-# MAGIC
-# MAGIC Cada checagem devolve um dicionário (`ok`, `detalhe`, ...) em vez de lançar uma
-# MAGIC exceção na hora - assim o notebook que chamou decide se quer só avisar ou parar a
-# MAGIC execução, e todos os resultados podem ser gravados juntos em uma tabela de
-# MAGIC histórico (`registrar_relatorio`), que serve de base para o monitoramento da
-# MAGIC pipeline (quantas checagens passaram/falharam a cada execução).
+"""Validações de qualidade de dados.
 
-# COMMAND ----------
+Funções reutilizadas pelos notebooks de Silver e Gold para checar duplicidade,
+valores ausentes e consistência entre tabelas (chaves de relacionamento).
+
+Cada checagem devolve um dicionário (`ok`, `detalhe`, ...) em vez de lançar uma
+exceção na hora - assim o notebook que chamou decide se quer só avisar ou parar a
+execução, e todos os resultados podem ser gravados juntos em uma tabela de
+histórico (`registrar_relatorio`), que serve de base para o monitoramento da
+pipeline (quantas checagens passaram/falharam a cada execução).
+
+Este arquivo é um módulo Python comum (sem formatação de notebook Databricks)
+de propósito: precisa ser importável como `quality.validacoes` pelos notebooks
+de Silver e Gold, e um arquivo com o cabeçalho "# Databricks notebook source"
+é tratado pelo Databricks como notebook, não como módulo importável.
+"""
 
 from pyspark.sql import functions as F
-
-# COMMAND ----------
 
 
 def checar_duplicidade(df, colunas_chave, nome_tabela):
@@ -71,6 +71,9 @@ def registrar_relatorio(spark, resultados, camada, catalogo="quality", schema="a
     monitorar a pipeline: dá para consultar depois quantas checagens falharam,
     em qual tabela e em qual execução.
     """
+    # CREATE SCHEMA só cria o schema dentro de um catálogo que já existe - o
+    # catálogo (nível acima, no Unity Catalog) precisa ser criado à parte.
+    spark.sql(f"CREATE CATALOG IF NOT EXISTS {catalogo}")
     spark.sql(f"CREATE SCHEMA IF NOT EXISTS {catalogo}.{schema}")
 
     linhas = [{**resultado, "camada": camada} for resultado in resultados]
