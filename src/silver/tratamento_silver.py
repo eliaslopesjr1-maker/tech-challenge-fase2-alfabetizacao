@@ -15,17 +15,32 @@
 
 # COMMAND ----------
 
+import os
+import sys
+
 from pyspark.sql import functions as F
 from pyspark.sql.window import Window
 
-# Importa as funções de checagem de qualidade em quality/validacoes.py. Funciona
-# porque o Databricks Repos coloca a raiz do repositório no sys.path automaticamente.
+# Para importar quality/validacoes.py é preciso que a raiz do repositório esteja
+# no sys.path. Isso acontece sozinho quando o notebook roda dentro de um
+# Databricks Repo, mas não quando o arquivo é importado direto no Workspace -
+# por isso a raiz é adicionada manualmente aqui, a partir do caminho deste
+# próprio notebook (.../<raiz>/src/silver/tratamento_silver), o que funciona
+# nos dois casos.
+_caminho_notebook = dbutils.notebook.entry_point.getDbutils().notebook().getContext().notebookPath().get()
+_raiz_repositorio = "/Workspace" + os.path.dirname(os.path.dirname(os.path.dirname(_caminho_notebook)))
+if _raiz_repositorio not in sys.path:
+    sys.path.insert(0, _raiz_repositorio)
+
 from quality.validacoes import checar_duplicidade, checar_valores_ausentes, checar_chave_estrangeira, registrar_relatorio
 
 CATALOGO_BRONZE = "bronze"
 CATALOGO_SILVER = "silver"
 SCHEMA = "alfabetizacao"
 
+# CREATE SCHEMA só cria o schema dentro de um catálogo que já existe - o
+# catálogo (nível acima, no Unity Catalog) precisa ser criado à parte.
+spark.sql(f"CREATE CATALOG IF NOT EXISTS {CATALOGO_SILVER}")
 spark.sql(f"CREATE SCHEMA IF NOT EXISTS {CATALOGO_SILVER}.{SCHEMA}")
 
 # COMMAND ----------
@@ -108,14 +123,33 @@ print(f"municipio: {spark.table(f'{CATALOGO_SILVER}.{SCHEMA}.municipio').count()
 # MAGIC
 # MAGIC Por isso, aqui elas são "desempilhadas": cada ano vira uma linha própria, com uma
 # MAGIC coluna `abrangencia` indicando se aquela meta é nacional, estadual ou municipal.
+# MAGIC
+# MAGIC A fonte publica mais de uma **edição** da meta ao longo do tempo (ex: uma
+# MAGIC revisão em 2023 e outra em 2024 para o mesmo município/rede - confirmado
+# MAGIC direto no BigQuery: a tabela de metas por município tem exatamente o dobro de
+# MAGIC linhas esperado, uma edição de 2023 e outra de 2024). Antes de desempilhar,
+# MAGIC mantemos só a edição mais recente por local/rede - senão a mesma meta
+# MAGIC apareceria duas vezes (uma por edição) depois do desempilhamento.
 
 # COMMAND ----------
 
 COLUNAS_META = [f"meta_alfabetizacao_{ano}" for ano in range(2024, 2031)]
 
 
+def manter_edicao_mais_recente(df, colunas_chave):
+    """Quando a fonte publicou mais de uma edição da meta para o mesmo
+    local/rede (colunas_chave + rede), mantém só a linha com o maior `ano`."""
+    janela_edicao = Window.partitionBy(*colunas_chave, "rede").orderBy(F.col("ano").desc())
+    return (
+        df.withColumn("_ordem_edicao", F.row_number().over(janela_edicao))
+        .filter(F.col("_ordem_edicao") == 1)
+        .drop("_ordem_edicao")
+    )
+
+
 def desempilhar_metas(df, abrangencia, colunas_chave):
     """Transforma as colunas meta_alfabetizacao_2024..2030 em uma linha por ano."""
+    df = manter_edicao_mais_recente(df, colunas_chave)
     pares = ", ".join([f"'{c.split('_')[-1]}', {c}" for c in COLUNAS_META])
     expressao_stack = f"stack({len(COLUNAS_META)}, {pares}) as (ano_meta, meta_percentual)"
 
@@ -239,7 +273,7 @@ resultados_qualidade_silver = [
     checar_valores_ausentes(df_municipio_silver, ["nome_municipio"], "silver.municipio"),
     checar_chave_estrangeira(df_alunos_silver, df_municipio_diretorio, "id_municipio", "silver.alunos"),
     checar_valores_ausentes(df_alunos_silver, ["proficiencia"], "silver.alunos"),
-    checar_duplicidade(df_metas_silver, ["abrangencia", "sigla_uf", "id_municipio", "ano_meta"], "silver.metas"),
+    checar_duplicidade(df_metas_silver, ["abrangencia", "sigla_uf", "id_municipio", "rede", "ano_meta"], "silver.metas"),
 ]
 
 # checar_valores_ausentes devolve uma lista (uma checagem por coluna) - achata
