@@ -22,6 +22,14 @@ Este arquivo registra as principais decisões tomadas durante o desenvolvimento,
 
 **Ponto de atenção identificado**: a coluna que representa a sigla do estado tem nomes diferentes entre as tabelas (`sigla_uf` nas tabelas de alfabetização, `sigla` no diretório de UF). Essa diferença precisa ser corrigida na camada Silver antes de juntar as tabelas.
 
+## Trade-offs considerados
+
+**Batch vs. streaming**: os dois são usados, cada um onde faz sentido, em vez de escolher só um. As seis tabelas do desafio (UF, município, metas, alunos) mudam pouco e não têm uma fonte viva - batch (`ingestao_bronze.py`) é mais simples e mais barato para esse caso: reprocessar tudo de tempos em tempos é barato porque o volume é pequeno. Já a chegada de novas medições de desempenho é simulada via streaming (Auto Loader) para demonstrar ingestão quase em tempo real, que o desafio pede explicitamente. O custo do streaming é maior complexidade (checkpoint, schema evolutivo, um Volume a mais) - só vale a pena porque o requisito pede essa capacidade, não porque os dados exigem.
+
+**Data lake vs. data warehouse**: escolhido Delta Lake (lakehouse) em vez de um data warehouse tradicional dedicado. Um data warehouse teria SQL/BI mais "pronto para uso" desde o início, mas é mais rígido para dado bruto/semi-estruturado e normalmente mais caro para o volume deste desafio. O Delta Lake dá a flexibilidade de guardar o dado bruto sem esquema fixo na Bronze, evolução de schema quando necessário (ex: streaming trazendo `timestamp_evento`), e ainda assim expõe SQL completo via Unity Catalog e SQL Warehouse - na prática, o melhor dos dois mundos para a Arquitetura Medalhão, que já pressupõe camadas de refinamento progressivo (algo que um data warehouse clássico não modela bem).
+
+**Custo vs. performance**: a escolha consistente do projeto foi priorizar custo sobre performance bruta, porque o volume (poucos milhões de linhas) e o uso (execuções periódicas, não contínuas) não justificam pagar por mais performance do que o necessário. Compute serverless que sobe só durante a execução (em vez de cluster sempre ligado), particionamento só onde realmente ajuda (ver seção de particionamento), e `trigger(availableNow=True)` no streaming (processa o que chegou e para, em vez de ficar streaming 24/7) são todas decisões que abrem mão de latência mínima em troca de custo previsível e baixo - aceitável porque nada aqui precisa de resposta em milissegundos.
+
 ## Estrutura do repositório
 
 **Decisão**: seguir a Arquitetura Medalhão (Bronze / Silver / Gold), com uma pasta em `src/` para cada camada, mais uma pasta `quality/` separada para os scripts de validação de dados.
@@ -57,7 +65,7 @@ Este arquivo registra as principais decisões tomadas durante o desenvolvimento,
 
 **Decisão**: foi criado um projeto gratuito no Google Cloud (`tech-challenge-alfabet-3340`), usado exclusivamente como identificador para consultar o BigQuery público da Base dos Dados - não hospeda nenhuma parte da solução.
 
-**Por quê**: a Base dos Dados exige um projeto do Google Cloud vinculado a cada consulta (mesmo gratuita) para controlar a cota de uso. Isso não muda a decisão de usar Databricks + Azure para a arquitetura da solução - é só a "chave de acesso" à fonte de dados.
+**Por quê**: a Base dos Dados exige um projeto do Google Cloud vinculado a cada consulta (mesmo gratuita) para controlar a cota de uso. Isso não muda a decisão de usar Databricks (AWS) para a arquitetura da solução - é só a "chave de acesso" à fonte de dados.
 
 **Confirmado**: o acesso funciona no modo gratuito (BigQuery Sandbox), sem precisar de cartão de crédito. Testado com uma consulta na tabela `uf` (retornou as 145 linhas esperadas).
 
